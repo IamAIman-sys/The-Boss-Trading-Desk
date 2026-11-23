@@ -564,6 +564,71 @@ The present checker matches quotes and numbers to the cited lines. It does not
 establish semantic correctness, complete claim coverage, or the investment thesis.
 Human review and the full Week 3 Verifier remain necessary.
 
+## The desk's page (Lab 05)
+
+```sh
+.venv/bin/python desk_ui.py        # then open http://127.0.0.1:8765
+```
+
+Type a ticker, optional peers and an optional price, and press Run. The page shows
+each node's name as it runs, then the verified report with its marks. With the
+box ticked, it then runs the value worksheet and the hook on the team's saved run
+and shows the worksheet too. The order is fixed in code. The page listens on this
+computer only, and it shows only Markdown files inside `runs/`. Every terminal
+command works as before.
+
+## Closes reader (Week 4)
+
+`closes_reader.py` has two functions: `daily_closes(ticker, start_date, end_date)`
+and `last_close_before(ticker, when)`. A trading day's close is at 4:00 PM
+Eastern. Set one source in `.env`:
+
+- `LSEG_APP_KEY`: an LSEG Workspace desktop session through lseg-data. The
+  Workspace app must be open. Install the library with
+  `uv pip install --python .venv/bin/python lseg-data`.
+- `CLOSES_FILE`: a CSV export (`ticker,date,close[,volume]`) kept outside this
+  folder. The reader refuses a file inside it.
+
+```sh
+.venv/bin/python closes_reader.py TICKER 2026-11-17T16:20:51   # the last close before a filing time
+.venv/bin/python -m unittest test_closes_reader
+```
+
+Check one close it prints against the exchange's official close for that date.
+The LSEG field names (`TR.CLOSEPRICE` with `Adjusted=0`, `TR.ACCUMULATEDVOLUME`)
+are at the top of the file; confirm them in Workspace on the first run. If no
+source is set, or the source has nothing for a ticker, the reader returns "not
+available" and the desk still finishes.
+
+When you give no `--price`, `flow_desk.py` takes the last close before the
+earnings 8-K's Accepted time as the one market number for P/E. `--filed
+YYYY-MM-DDTHH:MM:SS` (Eastern) overrides the time. No role receives anything
+else from the reader. The run saves that one close in
+`closes_reader_output.json`; a list of closes is never saved or committed.
+
+## Value worksheet and the hook (Lab 07)
+
+```sh
+.venv/bin/python .agents/skills/value-worksheet/scripts/worksheet.py runs/live/TICKER_DATE/RUN
+.venv/bin/python hooks/check_numbers.py PATH/TO/worksheet.md
+.venv/bin/python -m unittest discover -s .agents/skills/value-worksheet/tests
+```
+
+The worksheet skill reads the values in `.agents/skills/value-worksheet/worksheet.json`:
+the method and rates for the value range, the client's purchase size, the
+volume limit, the Form 4 lookback, the conviction rule and the persona file.
+We write these by hand; the skill stops and lists each blank value. Every line
+with an amount ends with its source in brackets: an XBRL tag and period, a saved
+filing line, `[computed]` with the arithmetic printed, a value in
+`worksheet.json`, or the closes reader. See the skill's `SKILL.md`.
+
+The hook (`hooks/check_numbers.py`) reads the worksheet itself and checks each
+number against that source. On any failure it prints the line and exits 2;
+when every number holds, it prints nothing. To make the coding agent run it when
+it finishes a turn, copy `hooks/codex_hooks.json` to `.codex/hooks.json` and trust
+it with `/hooks` in Codex (or merge `hooks/claude_settings_hook.json` into
+`.claude/settings.json`). Read the hook's file first: it runs with your permissions.
+
 ## Coding-agent skills
 
 `.agents/skills/` holds 8 skills from crewAI's official skill pack

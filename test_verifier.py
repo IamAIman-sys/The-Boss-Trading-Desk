@@ -138,5 +138,13 @@ class SentenceSplitTests(unittest.TestCase):
         self.assertEqual(verifier.split_sentences("One is 5. Two is 6."), ["One is 5.", "Two is 6."])
 
 
+class ShownPathTests(unittest.TestCase):
+    def test_saved_path_has_no_home_folder(self):
+        inside = verifier.PROJECT / "runs" / "ZZZT_RUN" / "flow" / "1"
+        self.assertEqual(verifier.shown_path(inside), "runs/ZZZT_RUN/flow/1")
+        self.assertEqual(verifier.shown_path("/elsewhere/user/ZZZT_RUN"), "ZZZT_RUN")
+        self.assertNotIn(str(Path.home()), verifier.shown_path(inside))
+
+
 if __name__ == "__main__":
     unittest.main()

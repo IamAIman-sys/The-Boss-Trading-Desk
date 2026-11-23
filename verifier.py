@@ -496,6 +496,19 @@ def summary(marks):
     return f"{len(marks)} numbers: {counts['Correct']} Correct, {counts['Wrong']} Wrong, {counts['Unsupported']} Unsupported"
 
 
+PROJECT = Path(__file__).resolve().parent
+
+
+def shown_path(folder):
+    """The path written into saved files: relative to the project, never the full path with the
+    computer's user name. A folder outside the project is shown by its name only."""
+    path = Path(folder).resolve()
+    try:
+        return path.relative_to(PROJECT).as_posix()
+    except ValueError:
+        return path.name
+
+
 def verify_run(folder, out_root=None, report_name="report.md", evidence=None):
     """Verify one saved run. Writes a new timestamped folder; never overwrites an earlier result.
 
@@ -507,7 +520,7 @@ def verify_run(folder, out_root=None, report_name="report.md", evidence=None):
     out = Path(out_root or Path(folder) / "verified") / stamp
     out.mkdir(parents=True, exist_ok=False)
     (out / "verified_report.md").write_text(render(run.report, marks, Path(folder).name), encoding="utf-8")
-    (out / "marks.json").write_text(json.dumps({"run": str(folder), "marks": marks, "core_claims": core_summary(marks)},
+    (out / "marks.json").write_text(json.dumps({"run": shown_path(folder), "marks": marks, "core_claims": core_summary(marks)},
                                                indent=2), encoding="utf-8")
     return out, marks
 

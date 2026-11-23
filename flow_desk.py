@@ -35,6 +35,7 @@ import threading
 from dataclasses import dataclass
 from typing import Literal
 
+import closes_reader
 import persona_rules
 import research_evidence as evidence
 
@@ -260,6 +261,7 @@ class DeskState(BaseModel):
     price: str | None = None
     price_date: str | None = None
     price_source: str | None = None
+    filed: str | None = None  # --filed override of the 8-K Accepted time (Eastern) for the closes reader
     price_note: dict = {}
     manager: list[dict] = []  # every Strategy Manager review: checks and the next node
     model: str = ""
@@ -297,6 +299,34 @@ def call_with_deadline(function, seconds):
     if "error" in box:
         raise box["error"]
     return box["result"]
+
+
+READER_SECONDS = 120  # the closes reader's own deadline; a vendor session that hangs gives "not available"
+
+
+def reader_price(ticker, folder, filed=None):
+    """The last official close before the filing time, from the closes reader, or None.
+
+    The filing time is --filed, else the earnings 8-K's EDGAR Accepted time (Eastern). Only this one close
+    leaves the reader; it is saved in the run folder for the hook, and no role receives anything else."""
+    filed = filed or (evidence.read_json(Path(folder) / "selected_filings.json").get("8-K") or {}).get("accepted")
+    if not filed:
+        print("Closes reader: no filing time (no 8-K Accepted time and no --filed); P/E not computed.", flush=True)
+        return None
+    try:
+        result = call_with_deadline(lambda: closes_reader.last_close_before(ticker, filed), READER_SECONDS)
+    except TimeoutError:
+        result = closes_reader.NOT_AVAILABLE
+    except ValueError as exc:  # a configuration error, such as an export file inside the project
+        raise data.DeskError(f"Closes reader: {exc}") from None
+    data.save_json(Path(folder) / "closes_reader_output.json", {"filed_et": filed, "result": result})
+    if not isinstance(result, dict):
+        print(f"Closes reader: no close before {filed} Eastern ({result}); P/E not computed. "
+              "Set LSEG_APP_KEY or CLOSES_FILE in .env, or give --price.", flush=True)
+        return None
+    print(f"Closes reader: {result['close']} USD, close of {result['date']}, last close before {filed} Eastern "
+          f"({result['source']})", flush=True)
+    return result
 
 
 def make_llm():
@@ -1083,6 +1113,14 @@ class ResearchDeskFlow(Flow[DeskState]):
                 run.run_step(step)
             folder = run.folder
             price = None  # step 5 already used it
+        if self.state.price is None:
+            # No --price: the last close before the filing time replaces it (Week 4 data contract).
+            close = reader_price(self.state.ticker, folder, self.state.filed)
+            if close:
+                price = Decimal(close["close"])
+                self.state.price_date = close["date"]
+                self.state.price_source = (f"{close['source']}; last official close before "
+                                           f"{close['before_et']} (filing time)")
         if price is not None:
             # Recompute step 5 (calculations, P/E) on the selected saved run with the supplied price.
             run = data.Desk(data.SECClient(), self.state.ticker, self.state.peers or [], price, 5)
@@ -1306,7 +1344,7 @@ def save_live(state, root=None):
                           "attempts": getattr(state, role.key).attempts} for role in ALL_ROLES}
     data.save_json(target / "live.json", {**record, "verified_summary": state.verified_summary, "roles": roles,
                                           "recommendation": state.advisor.output.get("recommendation"),
-                                          "source_run": str(out)})
+                                          "source_run": verifier.shown_path(out)})
     return target
 
 
@@ -1322,6 +1360,8 @@ def main(argv=None):
     parser.add_argument("--price", type=data.positive_price, help="USD share price for fiscal-year P/E")
     parser.add_argument("--price-date", help="Market date of the supplied price, YYYY-MM-DD")
     parser.add_argument("--price-source", help="HTTPS source URL of the supplied price")
+    parser.add_argument("--filed", help="Filing time override, YYYY-MM-DDTHH:MM:SS Eastern; the closes reader takes "
+                                         "the last close before it (default: the earnings 8-K's EDGAR Accepted time)")
     parser.add_argument("--live", action="store_true",
                         help="Live record run: fresh SEC data; stops before any model call if the earnings 8-K's "
                              "24-hour window has closed; saves the result in runs/live/")
@@ -1335,6 +1375,10 @@ def main(argv=None):
             raise data.DeskError("Use --price-date and --price-source together, with --price.")
         if args.live and (args.reuse or args.run_folder or args.prepare_only):
             raise data.DeskError("--live fetches fresh SEC data; do not combine it with --reuse, --run-folder or --prepare-only.")
+        if args.filed:
+            closes_reader.parse_when(args.filed)
+            if args.price is not None:
+                raise data.DeskError("Use --filed (the closes reader's price) or --price, not both.")
         if args.price_date:
             date.fromisoformat(args.price_date)
             if not args.price_source.startswith("https://"):
@@ -1344,7 +1388,8 @@ def main(argv=None):
         inputs = {"ticker": args.ticker, "reuse": args.reuse, "peers": peers,
                   "requested_run_folder": args.run_folder, "supplements_manifest": args.supplements,
                   "price": None if args.price is None else str(args.price),
-                  "price_date": args.price_date, "price_source": args.price_source, "live": args.live}
+                  "price_date": args.price_date, "price_source": args.price_source, "live": args.live,
+                  "filed": args.filed}
         if args.prepare_only:
             for name, value in inputs.items():
                 setattr(flow.state, name, value)
