@@ -1,0 +1,16 @@
+{
+  "description": "FIN 67110 Lab 07 hook: refuse 'done' while a recent worksheet has a number that does not hold. Copy this file to .codex/hooks.json to enable it, then trust it in Codex with /hooks.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$(git rev-parse --show-toplevel)/.venv/bin/python\" \"$(git rev-parse --show-toplevel)/hooks/check_numbers.py\" --hook",
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}
