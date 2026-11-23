@@ -6,6 +6,12 @@ from decimal import Decimal, InvalidOperation
 import json
 import re
 
+from holidays import financial_holidays
+
+
+NYSE_CALENDAR = financial_holidays("XNYS", categories="public")
+WINDOW_UNITS = {"calendar_days": "calendar days", "nyse_business_days": "NYSE business days"}
+
 
 class SeekerError(ValueError):
     pass
@@ -33,14 +39,25 @@ def number(value):
 
 def load_factors(path):
     try:
-        config = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        contents = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
         raise SeekerError(f"Cannot read factor JSON: {path}") from None
+    if not contents.strip():
+        raise SeekerError("Factor file is empty. Supply a window and at least one weighted factor.")
+    try:
+        config = json.loads(contents)
+    except ValueError:
+        raise SeekerError(f"Invalid factor JSON: {path}") from None
     if not isinstance(config, dict):
         raise SeekerError("Factor file must be a JSON object.")
     window = config.get("window_days")
     if type(window) is not int or window <= 0:
         raise SeekerError("Factor file is empty or incomplete: write your positive integer window_days by hand.")
+    unit = config.get("window_unit", "calendar_days")
+    if not isinstance(unit, str) or unit not in WINDOW_UNITS:
+        raise SeekerError("window_unit must be calendar_days or nyse_business_days.")
+    if not isinstance(config.get("newest_first_on_ties", False), bool):
+        raise SeekerError("newest_first_on_ties must be true or false.")
     factors = config.get("factors")
     if not isinstance(factors, list) or not factors:
         raise SeekerError("Factor file is empty: write your own factors, directions, chapters and weights.")
@@ -103,6 +120,7 @@ def extract(doc, issuer, metrics=(), parent_document=False):
     section = "Document text"
     lines = doc["text"].splitlines()
     spin_context = bool(re.search(r"\b(?:spin[- ]?off|separation and distribution)\b", doc["text"], re.I))
+    child = rf"(?<!\w){re.escape(issuer)}(?!\w)"
     for index, raw in enumerate(lines, 1):
         line = " ".join(raw.split())
         if not line:
@@ -113,17 +131,27 @@ def extract(doc, issuer, metrics=(), parent_document=False):
         if re.fullmatch(r"(?:Preliminary\s+)?Information Statement(?:\s+dated\s+.*)?", line, re.I):
             result["information"].append(source)
         # A parent's unrelated 8-K must not contribute a fact for this issuer.
-        if parent_document and issuer.lower() not in line.lower():
-            continue
+        if parent_document:
+            sentences = [s for s in re.split(r"(?<=[.!?])\s+(?=[A-Z])", line) if re.search(child, s, re.I)]
+            if len(sentences) != 1:
+                continue
+            line = sentences[0]
         negative = bool(re.search(r"\b(?:not|never|no longer|may|might|could)\b", line, re.I))
         distribution = re.search(r"\b(?:will distribute|distributed|has distributed|completed (?:the |its )?(?:spin-off|spinoff|distribution))\b", line, re.I)
-        if distribution and spin_context and not negative and re.search(r"\b(?:shares?|common stock|stockholders?|shareholders?)\b", line, re.I):
+        if parent_document and distribution:
+            child_shares = rf"{child}(?:['’]s)?\s+(?:common |ordinary |capital )?(?:stock|shares)\b"
+            shares_of_child = rf"(?:shares|stock|spin-off|spinoff|distribution) of (?:the (?:common )?stock of )?{child}(?=\s+(?:to|on|for|in|at|as)\b|[.,;:]|$)"
+            if not re.search(rf"{child_shares}|{shares_of_child}", line, re.I):
+                continue
+        equity_distribution = distribution and spin_context and re.search(r"\b(?:shares?|common stock|spin-off of|spinoff of)\b", line, re.I)
+        if equity_distribution and not negative:
             # Require recipients: a mere use of 'distribution' does not prove a spin.
             if re.search(r"\b(?:holders|stockholders|shareholders)\b", line, re.I):
                 result["proof"].append(source)
         for pattern, reason in (
-            (r"(?:we are|registrant is|company is|entity type\s*[:|])\s+(?:an?\s+)?(?:registered\s+)?(?:investment company|investment fund|closed-end fund|mutual fund|shell company)", "Fund or shell registration"),
-            (r"(?:registering|registration of)\s+(?:our\s+)?(?:already outstanding|existing outstanding|previously issued)\s+(?:shares|common stock)", "Registration of existing shares"),
+            (r"(?:we are|registrant is|company is|entity type\s*[:|])\s+(?:an?\s+)?(?:registered\s+)?(?:(?:closed-end (?:management )?)?investment company|investment fund|closed-end fund|mutual fund|shell company)", "Fund or shell registration"),
+            (r"(?:registering|registration of)\s+(?:our\s+)?(?:already (?:issued and )?outstanding|existing(?: outstanding)?|previously issued)\s+(?:shares|common stock)", "Registration of existing shares"),
+            (r"(?:registering|registration of)\s+(?:our\s+)?(?:shares|common stock)\s+(?:that (?:are|is) |which (?:are|is) )?(?:already|currently) outstanding\b", "Registration of existing shares"),
             (r"(?:abandoned|cancelled|canceled|terminated)\s+(?:the\s+)?(?:planned\s+)?(?:spin-off|spinoff|distribution)", "Distribution plan cancelled"),
         ):
             if re.search(pattern, line, re.I) and not re.search(r"\bnot\b", line, re.I):
@@ -153,8 +181,18 @@ def extract(doc, issuer, metrics=(), parent_document=False):
             narrative = None
             if field == "record_date":
                 narrative = re.search(rf"\b(?:holders|stockholders|shareholders) of record\s+(?:as of |on )?(?:the close of business on )?({DATE})", line, re.I)
-            elif distribution and len(set(re.findall(DATE, line, re.I))) == 1:
-                narrative = re.search(rf"\bon\s+({DATE})", line, re.I)
+            elif equity_distribution and len(set(re.findall(DATE, line, re.I))) == 1:
+                # Accept a date attached to the distribution event. A date attached
+                # to "holders of record" describes eligibility for the shares.
+                actor = r"(?:we|it|(?:the |our )?(?:parent|company|registrant)|(?-i:[A-Z][\w&,.'’-]*(?: [A-Z][\w&,.'’-]*)*))"
+                narrative = re.fullmatch(rf"On\s+({DATE}),?\s+{actor}\s+", line[:distribution.start()], re.I)
+                if not narrative:
+                    tail = line[distribution.end():]
+                    narrative = re.match(rf"\s+(?:on\s+)({DATE})", tail, re.I)
+                    if not narrative:
+                        event = re.match(r"\s+(?:its |the |our )?(?:common )?(?:shares|stock|spin-off|spinoff)\b", tail, re.I)
+                        if event:
+                            narrative = re.match(rf"\s+on\s+({DATE})", tail[event.end():], re.I)
             found = direct or narrative
             if found and not uncertain and not negative:
                 try:
@@ -208,7 +246,9 @@ def build_record(cik, name, documents, filings, metrics=(), issues=(), domestic=
     results = [extract(doc, name, metrics, doc.get("parent_document", False)) for doc in documents]
     facts = [f for result in results for f in result["facts"]]
     proof = [p for result in results for p in result["proof"]]
-    information = [p for result in results for p in result["information"]]
+    information = [p for doc, result in zip(documents, results)
+                   if doc["form"] in REGISTRATION_FORMS and not doc.get("parent_document")
+                   for p in result["information"]]
     rejections = [p for result in results for p in result["rejections"]]
     registrations = [d for d in documents if d["form"] in REGISTRATION_FORMS and not d.get("parent_document")]
     if registrations and not information and not issues:
@@ -242,7 +282,7 @@ def value(record, field):
     return fact["value"] if fact else None
 
 
-def classify(record, as_of, start, window):
+def classify(record, as_of, start, window, window_unit="calendar_days"):
     result = {"stage": "registered", "category": "watch", "reasons": [], "window_end": None}
     if record["rejections"]:
         return {**result, "category": "dropped", "reasons": [r["reason"] for r in record["rejections"]]}
@@ -252,15 +292,17 @@ def classify(record, as_of, start, window):
         result["reasons"].append("Parent identity not established.")
     if any(issue.startswith(("SEC ", "Unreadable", "No readable", "Document has", "Invalid SEC")) for issue in record["issues"]):
         result["reasons"].append("Filing coverage is incomplete; review before ranking.")
-    if record.get("domestic") is not True:
-        result["reasons"].append("U.S. incorporation not established." if record.get("domestic") is None else "Non-U.S. registrant; outside screen.")
+    if record.get("domestic") is False:
+        return {**result, "category": "outside_us", "reasons": ["Non-U.S. registrant; outside screen."]}
+    if record.get("domestic") is None:
+        result["reasons"].append("U.S. incorporation not established.")
     listing = [f for f in record["filings"] if f["form"] in {"CERT", "CERT/A"} and day(f["filed"]) <= as_of]
     if listing:
         result["stage"] = "listing approved"
     distribution = value(record, "distribution_date")
     # These must be the new issuer's filings, not the parent's or a CERT.
     proof = [f for f in record["filings"] if f["form"] in TRADING_FORMS and f["cik"] == record["cik"]
-             and day(f["filed"]) <= as_of and (not distribution or day(f["filed"]) >= day(distribution))]
+             and day(f["filed"]) <= as_of]
     if proof:
         result["stage"] = "trading"
         result["category"] = "unranked"
@@ -277,11 +319,15 @@ def classify(record, as_of, start, window):
     if distribution > as_of:
         result["reasons"].append("Distribution date is in the future.")
         return result
-    result["window_end"] = (distribution + timedelta(days=window)).isoformat()
+    if window_unit == "nyse_business_days":
+        window_end = NYSE_CALENDAR.get_nth_working_day(distribution, window)
+    else:
+        window_end = distribution + timedelta(days=window)
+    result["window_end"] = window_end.isoformat()
     if not proof:
-        result["reasons"].append("No own-company 10-Q, 10-K or Form 4 after distribution to prove trading.")
+        result["reasons"].append("No own-company 10-Q, 10-K or Form 4 by the as-of date to prove trading.")
         return result
-    result["stage"] = "in its window" if as_of <= distribution + timedelta(days=window) else "past it"
+    result["stage"] = "in its window" if as_of <= window_end else "past it"
     result["category"] = "window" if result["stage"] == "in its window" else "past"
     if result["reasons"] and result["category"] == "window":
         result["category"] = "unranked"
@@ -315,6 +361,8 @@ def choose_prices(payload, ticker, distribution, as_of):
             return {"reason": "Reader has a malformed close; no price selected."}
         if stamp <= distribution or stamp > as_of:
             rejected += 1
+            continue
+        if row.get("session") in ("when_issued", "when-issued"):
             continue
         if row.get("session") != "regular" or row.get("kind") != "official_close" or row.get("currency") != "USD":
             # Do not skip a questionable first observation and call a later one 'first'.
@@ -352,15 +400,20 @@ def measurements(record, prices, as_of):
     return values
 
 
-def rank(rows, factors):
+def rank(rows, factors, *, newest_first_on_ties=False):
     """Each factor uses its own full eligible pool, independent of other weights."""
-    active = [f for f in factors if number(f["weight"]) > 0]
     for row in rows:
+        row.pop("rank", None)
         row["points"] = {}
         row["total_points"] = None
         row["missing_factors"] = []
-    for factor in active:
+    for factor in factors:
         metric = factor["metric"]
+        if number(factor["weight"]) == 0:
+            for row in rows:
+                row["points"][factor["name"]] = {"points": "0", "metric": metric, "weight": "0",
+                    "direction": factor["direction"], "chapter": factor["chapter"]}
+            continue
         pool = [(row, number(row["measurements"][metric]["value"])) for row in rows if metric in row["measurements"]]
         for row in rows:
             if metric not in row["measurements"]:
@@ -378,7 +431,12 @@ def rank(rows, factors):
     for row in rows:
         if not row["missing_factors"]:
             row["total_points"] = str(sum((number(x["points"]) for x in row["points"].values()), Decimal(0)))
-    ranked = sorted((r for r in rows if r["total_points"] is not None), key=lambda r: (-number(r["total_points"]), r["cik"]))
+
+    def review_order(row):
+        age = int(row["measurements"]["days_since_distribution"]["value"]) if newest_first_on_ties else 0
+        return -number(row["total_points"]), age, row["cik"]
+
+    ranked = sorted((r for r in rows if r["total_points"] is not None), key=review_order)
     for i, row in enumerate(ranked, 1):
         row["rank"] = i
     return ranked

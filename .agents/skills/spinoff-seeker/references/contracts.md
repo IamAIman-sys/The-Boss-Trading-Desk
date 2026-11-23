@@ -2,9 +2,17 @@
 
 ## Student factor file
 
-The shipped `factors.json` contains no selections. The student writes every value.
-`window_days` is a positive integer in calendar days after distribution. Each
-factor needs a unique `name`, `metric`, `direction` (`higher` or `lower`), `chapter`
+The included `factors.json` is a proposed configuration for review. Lab 06
+asks the student to choose the factors and write their own factor list.
+`window_days` is a positive integer. The supplied `window_unit` is
+`nyse_business_days`. Count the first NYSE session after distribution as day 1.
+Weekends and full exchange closures are skipped. Early closes count as one day.
+Day 90 is included. Older files that omit the unit use `calendar_days`.
+Recency measures calendar days with either window setting. It has zero weight in
+the supplied file and breaks ties in total points.
+[NYSE holidays and trading hours](https://www.nyse.com/trade/hours-calendars)
+
+Each factor needs a unique `name`, `metric`, `direction` (`higher` or `lower`), `chapter`
 (the student's source reference), and a finite nonnegative numeric `weight`.
 At least one weight must be positive. More factor objects may be added by hand.
 There is no default factor, weight, direction, chapter, or window.
@@ -32,15 +40,16 @@ For higher-is-better, count values strictly lower; for lower-is-better, strictly
 higher. Percentile is `(worse + equal_other / 2) / (pool_size - 1)`; for one item it
 is `0.5`. Points are `weight × percentile`. No rounding enters ranking. Total is
 the sum of active-factor points. A missing active input prevents a total and rank.
-Zero-weight factors have no points and cannot change another factor's pool or
-points. CIK sorts tied totals for stable display; it conveys no economic preference.
+The report shows 0 points for a zero-weight factor. Each other factor keeps its
+pool and points. When `newest_first_on_ties` is true, equal totals sort by the
+later distribution date first. Equal dates then sort by CIK. When the setting is
+false or absent, equal totals sort by CIK alone.
 The report prints raw values, weights, percentiles, pool counts and arithmetic.
 
 ## Closes-reader interface
 
-No standalone official-closes reader existed in the inspected project when this
-skill was built. This skill supplies the interface; it does not invent a vendor
-connection or read an export. Pass the user's Python module with `--closes-reader`.
+The seeker looks for `closes_reader.py` at the project root. To select another
+file, pass its path with `--closes-reader`. An explicit path must exist.
 The module exports:
 
 ```python
@@ -77,8 +86,8 @@ it when the provider supports that assertion. Otherwise return not available.
 The seeker cannot prove exchange-calendar completeness from rows alone. It does
 check declared coverage, ticker, dates, numeric validity, currency, source,
 regular session and official-close kind, and rejects contradictory duplicate dates.
-Out-of-range rows are excluded. A suspicious row after distribution makes the
-price unavailable; it never silently chooses a later row as the first close.
+Out-of-range rows and explicit when-issued sessions are excluded. An ambiguous
+session, adjusted price or conflicting regular close makes the price unavailable.
 
 The reader is the user's executable code and controls its own provider credentials,
 rate limits, User-Agent and restricted-data access. Keep its raw pulls and export
@@ -106,42 +115,43 @@ recorded but cannot place a name in its window before that date.
 Form 10 registration variants and amendments, CERTs, and distribution-period 8-Ks
 are discovered in form indexes and the full submissions history. Filing index
 pages supply the primary document and readable exhibits. The parent CIK in the
-registry leads to the parent's own 8-Ks; only lines naming the candidate issuer
-contribute facts from those parent documents. An unresolved parent CIK is reported.
+registry leads to the parent's own 8-Ks, including announcements filed before
+the requested distribution start. A parent distribution sentence must identify
+the child and the shares or business distributed. An unresolved parent CIK is reported.
 
 Explicit non-spin fund/shell/existing-share registrations and registrations without
 a readable information statement are dropped with evidence. Later explicit parent
 distribution evidence can rescue them. No-information-statement rejection is not
 made when documents could not be read. A spin-off/separation context plus an actual
 parent distribution statement is required; the word "spinoff" by itself is not proof.
-An own-company 10-Q, 10-K or Form 4 at or after distribution proves trading for this
+An own-company 10-Q, 10-K or Form 4 filed by the as-of date proves trading for this
 lab's rule. CERT alone means listing approved. Parent Form 4s are not trading proof.
 
-Window boundaries are inclusive. Future distributions remain on watch. A missing
+Window boundaries are inclusive. Future distributions remain outside the ranking. A missing
 record/distribution date, unknown U.S. incorporation or absent parent proof prevents
 ranking. Earlier-than-start distributions and past-window names are reported
 separately. A completed window does not imply that a name is attractive.
 
 ## Operations
 
-Only existing dependencies `requests`, `beautifulsoup4`, `python-dotenv` and `pypdf`
-are used. No existing project files need edits. If dependencies are missing:
+The seeker uses the offline NYSE calendar from the `holidays` package.
+Install the seeker's dependencies from the project root.
 
 ```sh
-.venv/bin/python -m pip install 'requests>=2.32,<3' 'beautifulsoup4>=4.12,<5' 'python-dotenv>=1,<2' 'pypdf>=5,<7'
+.venv/bin/python -m pip install -r .agents/skills/spinoff-seeker/requirements.txt
 ```
 
-Validate factors before requests, reader imports or output creation. No live run
-is possible with the shipped blank factor file. Run tests with:
+Validate factors before requests, reader imports or output creation. An empty or
+incomplete file stops the run with a message. Run the offline tests with:
 
 ```sh
 .venv/bin/python -m unittest discover -s .agents/skills/spinoff-seeker/tests -p 'test_*.py' -v
 ```
 
-After writing factors, run:
+With a ready project-root reader, run:
 
 ```sh
-.venv/bin/python .agents/skills/spinoff-seeker/scripts/seeker.py --start-date 2025-11-15
+.venv/bin/python .agents/skills/spinoff-seeker/scripts/seeker.py --start-date 2025-11-18 --closes-reader ./closes_reader.py
 ```
 
 Supply a ready reader by adding `--closes-reader /absolute/path/to/reader.py`.

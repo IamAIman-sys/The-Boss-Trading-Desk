@@ -27,17 +27,12 @@ class SECClient:
         self.ua, self.cache = ua, Path(cache)
         self.session = session or requests.Session()
         self.sleep, self.clock, self.last = sleep, clock, None
-        self.memory = {}
 
     def get(self, url, *, immutable=False, missing_ok=False):
         original = url
-        if url in self.memory:
-            return self.memory[url]
         path = self.cache / (sha256(url.encode()).hexdigest() + ".bin")
         if immutable and path.exists():
-            data = path.read_bytes()
-            self.memory[url] = data
-            return data
+            return path.read_bytes()
         for attempt in range(5):
             parsed = urlparse(url)
             if parsed.scheme != "https" or parsed.hostname not in {"www.sec.gov", "data.sec.gov"}:
@@ -64,7 +59,6 @@ class SECClient:
                 return None
             if response.status_code != 200:
                 raise SeekerError(f"SEC HTTP {response.status_code}: {original}")
-            self.memory[original] = response.content
             if immutable:
                 self.cache.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(response.content)
@@ -85,12 +79,14 @@ def parse_index(text, url):
     """Read SEC form.idx fixed-width columns without dropping malformed records."""
     rows = []
     for line in text.splitlines():
-        match = re.match(r"^(\S+)\s+(.+?)\s+(\d{1,10})\s+(\d{4}-\d{2}-\d{2})\s+(edgar/data/\d+/\d{10}-\d{2}-\d{6}\.txt)\s*$", line)
+        match = re.match(r"^(\S+)\s+(.+?)\s+(\d{1,10})\s+(\d{4}-\d{2}-\d{2}|\d{8})\s+(?:/?Archives/)?(edgar/data/\d+/\d{10}-\d{2}-\d{6}\.txt)\s*$", line)
         if not match:
             if "edgar/data/" in line:
                 raise SeekerError(f"Unparsed filing row in EDGAR form index: {url}")
             continue
         form, name, cik, filed, path = match.groups()
+        if len(filed) == 8:
+            filed = f"{filed[:4]}-{filed[4:6]}-{filed[6:]}"
         day(filed)
         rows.append({"form": form, "name": name.strip(), "cik": cik.zfill(10), "filed": filed,
                      "accession": path.rsplit("/", 1)[1][:-4], "index": url, "path": path})

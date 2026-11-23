@@ -1,24 +1,30 @@
 ---
 name: spinoff-seeker
-description: Find and screen U.S. spinoff candidates from SEC form indexes, maintain filing-cited facts, and rank a distribution-date window using the student's handwritten factors. Use for the Week 4 Lab 06 seeker or a repeat spinoff screen; not for recommendations, the earnings desk, or writing the student's factors.
+description: Find U.S. spinoff candidates in SEC form indexes, keep filing citations, and rank names in a distribution-date window using factors.json. Use for the Week 4 Lab 06 seeker or a repeat spinoff screen.
 ---
 
 # Spinoff seeker
 
 Run the deterministic scripts in this folder. Do not replace missing filing facts
 with model knowledge. Never estimate a fact. Never use a when-issued price as the
-first price. Never write the student's factors, directions, chapters, window or
-weights. `factors.json` intentionally contains only blank values; validation must
-fail until the student fills it in. A blank template is a deliverable, not a bug.
+first price. Read the factors, directions, chapters, weights and window from
+`factors.json`. Stop if it is blank. The included configuration is a proposed
+screen for review. Lab 06 asks the student to make their own selections.
 
 Read [references/contracts.md](references/contracts.md) for factor syntax, reader
 integration, extraction limits and the exact ranking formula. The scripts make no
 model calls and do not load or modify the desk's roles, personas or Python files.
 
+Install the seeker's dependencies once from the project root with
+`.venv/bin/python -m pip install -r .agents/skills/spinoff-seeker/requirements.txt`.
+The configured window ends on the 90th NYSE business day after distribution.
+Recency earns 0 points. When total points match, review the spinoff with the
+later distribution date first.
+
 From the project root:
 
 ```sh
-.venv/bin/python .agents/skills/spinoff-seeker/scripts/seeker.py --start-date 2025-11-15
+.venv/bin/python .agents/skills/spinoff-seeker/scripts/seeker.py --start-date 2025-11-18 --closes-reader ./closes_reader.py
 .venv/bin/python -m unittest discover -s .agents/skills/spinoff-seeker/tests -p 'test_*.py' -v
 ```
 
@@ -29,10 +35,10 @@ discovery; every such report states the resulting coverage limitation. Current
 daily form indexes supplement the full-index bridge. Index or submissions errors
 must never be presented as an exhaustive search with no candidates.
 
-Use `--closes-reader /absolute/path/to/reader.py` only for the user's own reader
-that implements the documented interface. Do not run a vendor reader or inspect
-restricted exports while building this skill. If it is absent or returns no data,
-finish with prices not available and leave price-dependent names unranked. Do not
+The default reader is `closes_reader.py` at the project root. An explicit
+`--closes-reader` path must exist and implement the documented interface.
+With no reader installed and no explicit path, or when the reader returns no data,
+report the gap and leave price-dependent names unranked. Do not
 substitute the optional Financial Datasets adjusted-price endpoint for official
 closes. Each request made by the SEC client reads its User-Agent from the project's
 `.env`, uses at least 0.26 seconds between starts, and has finite retries.

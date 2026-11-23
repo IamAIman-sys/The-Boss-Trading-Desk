@@ -79,16 +79,21 @@ class FactorsTests(unittest.TestCase):
             path.write_text(json.dumps(data))
             return core.load_factors(path)
 
-    def test_blank_shipped_template_is_rejected_before_network_or_reader(self):
-        with patch.object(seeker, 'SECClient') as client, patch.object(seeker, 'load_reader') as reader, redirect_stderr(StringIO()) as error:
-            result = seeker.main(['--start-date', '2025-01-01'])
-        self.assertEqual(result, 1)
-        self.assertIn('empty or incomplete', error.getvalue())
-        client.assert_not_called()
-        reader.assert_not_called()
-        template = json.loads((SCRIPTS.parent / 'factors.json').read_text())
-        self.assertIsNone(template['window_days'])
-        self.assertTrue(all(v in ('', None) for v in template['factors'][0].values()))
+    def test_blank_factor_files_fail_before_network_or_reader(self):
+        for contents in ('', '  \n', '{}', '{"window_days": null, "factors": []}'):
+            with self.subTest(contents=contents), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'factors.json'
+                path.write_text(contents)
+                with patch.object(seeker, 'SECClient') as client, patch.object(seeker, 'load_reader') as reader, redirect_stderr(StringIO()) as error:
+                    self.assertEqual(seeker.main(['--start-date', '2025-01-01', '--factors', str(path)]), 1)
+                self.assertIn('empty', error.getvalue().lower())
+                client.assert_not_called()
+                reader.assert_not_called()
+
+    def test_shipped_factor_file_is_a_valid_screen(self):
+        data = core.load_factors(SCRIPTS.parent / 'factors.json')
+        self.assertGreater(data['window_days'], 0)
+        self.assertGreaterEqual(len(data['factors']), 2)
 
     def test_all_student_fields_required(self):
         for field in ('name', 'metric', 'direction', 'chapter', 'weight'):
@@ -97,7 +102,13 @@ class FactorsTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(core.SeekerError):
                 self.validate(data)
 
+    def test_newest_first_on_ties_requires_a_boolean(self):
+        with self.assertRaisesRegex(core.SeekerError, 'newest_first_on_ties'):
+            self.validate({**config(), 'newest_first_on_ties': 'false'})
+
     def test_window_direction_weights_and_duplicates(self):
+        with self.assertRaisesRegex(core.SeekerError, 'window_unit'):
+            self.validate({**config(), 'window_unit': 'unknown'})
         for window in (None, 0, -1, True, 1.5):
             with self.subTest(window=window), self.assertRaises(core.SeekerError):
                 self.validate({**config(), 'window_days': window})
@@ -208,6 +219,26 @@ class ExtractionTests(unittest.TestCase):
         item = record('INFORMATION STATEMENT\nWe distributed common shares to stockholders as a dividend.')
         self.assertFalse(item['spinoff_evidence'])
 
+    def test_unrelated_dividend_does_not_rescue_or_supply_a_distribution_date(self):
+        initial = doc('FORM 10\nRegistration materials only.')
+        unrelated = doc('Item 8.01\nSpin-off update\nOn March 1, 2025 Parent One distributed a cash dividend to its shareholders. Issuer One is a subsidiary.',
+                        '2025-03-02', '8-K', True)
+        item = record(documents=[initial, unrelated])
+        self.assertTrue(item['rejections'])
+        self.assertIsNone(core.value(item, 'distribution_date'))
+
+    def test_information_statement_must_belong_to_registration(self):
+        item = record(documents=[doc('FORM 10'), doc('INFORMATION STATEMENT', '2025-03-02', '8-K')])
+        self.assertTrue(item['rejections'])
+
+    def test_parent_must_name_exact_child_and_identify_its_distribution(self):
+        for line in ('On March 1, 2025 the parent distributed Issuer One Hundred common shares to shareholders in a spin-off.',
+                     'On March 1, 2025 the parent distributed Other Issuer common shares to shareholders in a spin-off. Issuer One is our adviser.'):
+            parent = doc(line, '2025-03-02', '8-K', True)
+            found = core.extract(parent, 'Issuer One', parent_document=True)
+            self.assertFalse(found['proof'])
+            self.assertFalse(found['facts'])
+
     def test_negated_distribution_not_proof(self):
         item = record('INFORMATION STATEMENT\nWe will not distribute common shares to shareholders in a spin-off.')
         self.assertFalse(item['spinoff_evidence'])
@@ -228,12 +259,40 @@ class ExtractionTests(unittest.TestCase):
         self.assertTrue(core.extract(parent, 'Issuer One', parent_document=True)['facts'])
         self.assertFalse(core.extract(parent, 'Different Issuer', parent_document=True)['facts'])
 
+    def test_record_holder_date_is_not_distribution_date(self):
+        r = record(TEXT.replace('Distribution date: March 1, 2025',
+            'The Parent will distribute shares in a spin-off to shareholders of record on February 20, 2025.'))
+        self.assertIsNone(core.value(r, 'distribution_date'))
+        self.assertEqual(core.value(r, 'record_date'), '2025-02-20')
+
+    def test_announcement_date_is_not_the_date_of_distribution(self):
+        for wording in ('On February 20, 2025 the parent announced that it will distribute shares to stockholders.',
+                        'On February 20, 2025 investors were advised that the parent distributed shares to stockholders.'):
+            r = record(TEXT.replace('Distribution date: March 1, 2025', wording))
+            self.assertIsNone(core.value(r, 'distribution_date'))
+
+    def test_existing_shares_and_closed_end_management_fund_are_rejected(self):
+        for text in ('Registration of already issued and outstanding shares.',
+                     'We are registering shares that are already outstanding.',
+                     'We are a closed-end management investment company.'):
+            with self.subTest(text=text):
+                r = record('INFORMATION STATEMENT\n' + text)
+                self.assertEqual(r['rejections'][0]['source']['quote'], text)
+
     def test_numeric_label_parser_wont_guess_table_units_or_columns(self):
         text = TEXT.replace('Synthetic measure: 12 million', 'Synthetic measure | 12 | 15')
         self.assertNotIn('filing:Synthetic measure', record(text)['observations'])
 
 
 class StageTests(unittest.TestCase):
+    def test_same_rules_apply_to_different_made_up_issuers(self):
+        for cik, issuer, parent in [('0000000071', 'Synthetic Issuer A', 'Synthetic Parent A'),
+                                    ('0000000072', 'Synthetic Issuer B', 'Synthetic Parent B')]:
+            filing = {**FILING, 'cik': cik, 'form': '10-K'}
+            data = core.build_record(cik, issuer, [doc(TEXT.replace('Parent One', parent))], [filing], domestic=True)
+            self.assertEqual(core.value(data, 'parent'), parent)
+            self.assertEqual(core.classify(data, date(2025, 3, 20), date(2025, 1, 1), 30)['category'], 'window')
+
     def status(self, item, as_of='2025-03-20', start='2025-01-01'):
         return core.classify(item, core.day(as_of), core.day(start), 30)
 
@@ -248,11 +307,13 @@ class StageTests(unittest.TestCase):
         item['facts']['distribution_date'] = None
         self.assertEqual(self.status(item)['stage'], 'trading')
 
-    def test_parent_filings_and_pre_distribution_child_filings_do_not_prove_trading(self):
-        for filing in ({**FILING, 'cik': PARENT, 'form': '4', 'filed': '2025-03-05'},
-                       {**FILING, 'form': '10-Q', 'filed': '2025-02-15'}):
-            item = record(filings=[filing])
-            self.assertEqual(self.status(item)['category'], 'watch')
+    def test_trading_requires_own_filing_but_not_a_post_distribution_filing(self):
+        for form in ('4', '10-Q', '10-K'):
+            with self.subTest(form=form):
+                filing = {**FILING, 'form': form, 'filed': '2025-02-15'}
+                self.assertEqual(self.status(record(filings=[filing]))['stage'], 'in its window')
+                self.assertEqual(self.status(record(filings=[{**filing, 'cik': PARENT}]))['category'], 'watch')
+                self.assertEqual(self.status(record(filings=[filing]), '2025-02-28')['stage'], 'trading')
 
     def test_form4_in_child_list_proves_trading(self):
         item = record(filings=[{**FILING, 'form': '4', 'filed': '2025-03-03'}])
@@ -262,6 +323,36 @@ class StageTests(unittest.TestCase):
         self.assertEqual(self.status(record(), '2025-03-31', '2025-03-01')['category'], 'window')
         self.assertEqual(self.status(record(), start='2025-03-02')['category'], 'outside')
 
+    def test_configured_window_ends_on_the_90th_nyse_session(self):
+        settings = core.load_factors(SCRIPTS.parent / 'factors.json')
+        self.assertEqual(settings['window_days'], 90)
+        self.assertEqual(settings.get('window_unit'), 'nyse_business_days')
+        start = date(2025, 3, 1)  # Distribution on Saturday.
+        last_day = date(2025, 7, 10)
+        rows, ranked = seeker.screen([record()], settings, start, last_day,
+                                     lambda *args: {**series(), 'end_date': last_day.isoformat()})
+        self.assertEqual(ranked[0]['status']['window_end'], last_day.isoformat())
+        self.assertEqual(ranked[0]['measurements']['days_since_distribution']['value'], '131')
+        report = seeker.render(rows, ranked, settings, str(last_day), [], start, start, last_day, [])
+        self.assertIn('90 NYSE business days', report)
+        self.assertIn('window ends 2025-07-10', report)
+        rows, ranked = seeker.screen([record()], settings, start, date(2025, 7, 11))
+        self.assertFalse(ranked)
+        self.assertEqual(rows[0]['status']['stage'], 'past it')
+
+    def test_window_skips_full_closures_and_counts_short_sessions(self):
+        for distribution, length, expected in (
+            ('2026-11-25', 1, '2026-11-27'),  # Thanksgiving, then an early close.
+            ('2026-11-25', 2, '2026-11-30'),  # Weekend after the early close.
+            ('2025-01-08', 1, '2025-01-10'),  # National day of mourning.
+        ):
+            with self.subTest(distribution=distribution, length=length):
+                item = record()
+                item['facts']['distribution_date']['value'] = distribution
+                settings = {**config(), 'window_days': length, 'window_unit': 'nyse_business_days'}
+                rows, _ = seeker.screen([item], settings, date(2025, 1, 1), core.day(distribution))
+                self.assertEqual(rows[0]['status']['window_end'], expected)
+
     def test_future_distribution_and_missing_record_date_not_ranked(self):
         self.assertEqual(self.status(record(), '2025-02-25')['category'], 'watch')
         item = record()
@@ -269,10 +360,10 @@ class StageTests(unittest.TestCase):
         self.assertEqual(self.status(item)['category'], 'unranked')
 
     def test_unknown_or_foreign_domicile_not_ranked(self):
-        for domestic in (None, False):
+        for domestic, category in ((None, 'unranked'), (False, 'outside_us')):
             item = record()
             item['domestic'] = domestic
-            self.assertEqual(self.status(item)['category'], 'unranked')
+            self.assertEqual(self.status(item)['category'], category)
         self.assertTrue(edgar.domestic_status({'stateOfIncorporation': 'DE'}))
         self.assertFalse(edgar.domestic_status({'stateOfIncorporation': 'Z9'}))
         self.assertIsNone(edgar.domestic_status({}))
@@ -292,8 +383,24 @@ class PriceTests(unittest.TestCase):
         self.assertEqual(Decimal(values['return_since_first_close_pct']['value']), -10)
 
     def test_when_issued_adjusted_or_unknown_session_after_distribution_refused(self):
-        for changed in ({'session': 'when_issued'}, {'kind': 'adjusted_close'}, {'session': None}, {'currency': 'EUR'}):
+        for changed in ({'kind': 'adjusted_close'}, {'session': None}, {'currency': 'EUR'}):
             self.assertIn('reason', self.select(series([quote(**changed), quote('2025-03-04')])))
+
+    def test_first_regular_close_after_explicit_when_issued_observation(self):
+        prices = self.select(series([quote(session='when_issued'), quote('2025-03-04', '17')]))
+        self.assertEqual((prices['first']['date'], prices['first']['close']), ('2025-03-04', '17'))
+
+    @unittest.skipUnless((seeker.ROOT / 'closes_reader.py').is_file(), 'Project closes reader is not installed')
+    def test_project_reader_keeps_when_issued_out_of_first_close(self):
+        reader = seeker.load_reader(seeker.ROOT / 'closes_reader.py')
+        source = Mock()
+        source.name = 'made-up price source'
+        source.rows.return_value = ([quote(session='when_issued'), quote('2025-03-04', '17')], True)
+        # Inject only synthetic rows. This bypasses the project .env and all vendors.
+        payload = reader('TEST', '2025-03-02', '2025-03-20', source=source)
+        prices = self.select(payload)
+        self.assertEqual((prices['first']['date'], prices['first']['close']), ('2025-03-04', '17'),
+                         'The project reader must preserve or exclude the when-issued row.')
 
     def test_incomplete_or_short_coverage_cannot_claim_first_close(self):
         for changed in ({'complete': False}, {'start_date': '2025-03-04'}, {'end_date': '2025-03-19'}, {'ticker': 'OTHER'}):
@@ -315,6 +422,42 @@ class PriceTests(unittest.TestCase):
 
 
 class RankingTests(unittest.TestCase):
+    def test_shipped_screen_uses_recency_only_to_break_equal_scores(self):
+        settings = core.load_factors(SCRIPTS.parent / 'factors.json')
+        cases = [
+            ('0000000004', 'TWIN', '2025-03-17', '95'),
+            ('0000000001', 'OLDER', '2025-03-10', '95'),
+            ('0000000005', 'LATEST', '2025-03-18', '102'),
+            ('0000000003', 'NEWER', '2025-03-17', '95'),
+            ('0000000002', 'EARLY', '2025-03-03', '90'),
+        ]
+        records = []
+        closes = {}
+        for cik, ticker, distribution, latest in cases:
+            text = TEXT.replace('March 1, 2025', distribution).replace('TEST', ticker)
+            records.append(core.build_record(cik, ticker, [doc(text)],
+                [{**FILING, 'cik': cik, 'form': '10-Q', 'filed': '2025-03-19'}], domestic=True))
+            closes[ticker] = latest
+
+        def reader(ticker, start, end):
+            return {**series([quote(start, '100'), quote(end, closes[ticker])]),
+                    'ticker': ticker, 'start_date': start, 'end_date': end}
+
+        start, as_of = date(2025, 3, 1), date(2025, 3, 20)
+        rows, ranked = seeker.screen(records, settings, start, as_of, reader)
+        self.assertEqual([r['name'] for r in ranked], ['EARLY', 'NEWER', 'TWIN', 'OLDER', 'LATEST'])
+        self.assertEqual([Decimal(r['total_points']) for r in ranked], [100, 50, 50, 50, 0])
+        for row in ranked:
+            age = next(p for p in row['points'].values() if p['metric'] == 'days_since_distribution')
+            self.assertEqual(Decimal(age['points']), 0)
+        report = seeker.render(rows, ranked, settings, str(as_of), [], start, start, as_of, [])
+        self.assertIn('later distribution date first', report)
+
+        # Existing configurations without this preference use CIK for equal scores.
+        legacy = {k: v for k, v in settings.items() if k != 'newest_first_on_ties'}
+        _, ranked = seeker.screen(records, legacy, start, as_of, reader)
+        self.assertEqual([r['name'] for r in ranked[1:4]], ['OLDER', 'NEWER', 'TWIN'])
+
     def rows(self):
         return [{'cik': str(i), 'measurements': {
             'distribution_ratio': {'value': str(i)}, 'days_since_distribution': {'value': str(i * 10)}}}
@@ -340,7 +483,7 @@ class RankingTests(unittest.TestCase):
         changed[0]['weight'] = 0
         core.rank(rows, changed)
         self.assertEqual(before, [r['points']['Synthetic B'] for r in rows])
-        self.assertTrue(all('Synthetic A' not in r['points'] for r in rows))
+        self.assertEqual([Decimal(r['points']['Synthetic A']['points']) for r in rows], [0, 0, 0])
         self.assertIsNotNone(rows[0]['total_points'])
 
     def test_one_item_and_missing_active_input(self):
@@ -353,6 +496,25 @@ class RankingTests(unittest.TestCase):
 
 
 class NetworkAndIndexTests(unittest.TestCase):
+    def test_full_history_can_release_downloads_after_each_index(self):
+        # A fresh fetch of a mutable index must not retain earlier response bodies.
+        import gc
+        import weakref
+        class Body(bytearray):
+            pass
+        class Session:
+            def get(self, url, **kwargs):
+                return Mock(status_code=200, content=Body(b'Form Type'))
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / '.env'
+            env.write_text('SEC_USER_AGENT=Unit Test unit@example.test\n')
+            client = edgar.SECClient(env, Path(tmp) / 'cache', session=Session(), sleep=lambda n: None)
+            body = client.get('https://www.sec.gov/Archives/edgar/full-index/2000/QTR1/form.idx')
+            first = weakref.ref(body)
+            del body
+            gc.collect()
+            self.assertIsNone(first())
+
     def test_all_request_starts_rate_limited_and_identified_even_retry_redirect(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp) / '.env'
@@ -393,6 +555,10 @@ class NetworkAndIndexTests(unittest.TestCase):
         with self.assertRaises(core.SeekerError):
             edgar.parse_index('<html>Access denied</html>', 'fixture')
 
+    def test_daily_form_index_compact_date_and_archive_prefix(self):
+        row = edgar.parse_index('10-12G/A  Issuer One  1  20250320  /Archives/edgar/data/1/' + ACC + '.txt', 'daily')[0]
+        self.assertEqual((row['form'], row['filed'], row['cik']), ('10-12G/A', '2025-03-20', CIK))
+
     def test_unparsed_index_row_cannot_silently_disappear(self):
         with self.assertRaises(core.SeekerError):
             edgar.parse_index('Form Type\n10-12B damaged row edgar/data/1/unknown.txt', 'fixture')
@@ -432,6 +598,30 @@ class ReportTests(unittest.TestCase):
         self.assertIn('What the data cannot show', report)
         self.assertIn('section THE SEPARATION AND DISTRIBUTION', report)
         self.assertEqual(report.strip().splitlines()[-1], 'screens, not recommendations')
+
+    def test_ranked_report_row_shape_and_zero_weight_points(self):
+        data = config()
+        data['factors'][1]['weight'] = 0
+        rows, ranked = seeker.screen([record()], data, date(2025, 1, 1), date(2025, 3, 20), lambda *a: series())
+        report = seeker.render(rows, ranked, data, '2025-03-20', [], date(2025, 1, 1), date(2024, 1, 1), date(2025, 3, 20), [])
+        self.assertIn('| Issuer One | Parent One | distributed 2025-03-01 | window ends 2025-03-31 | 20 USD on 2025-03-03 | Synthetic A 1.0, Synthetic B 0 |', report.splitlines())
+
+    def test_price_factor_details_label_value_with_its_date(self):
+        data = config()
+        data['factors'][0]['metric'] = 'first_close'
+        rows, ranked = seeker.screen([record()], data, date(2025, 1, 1), date(2025, 3, 20), lambda *a: series())
+        report = seeker.render(rows, ranked, data, '2025-03-20', [], date(2025, 1, 1), date(2024, 1, 1), date(2025, 3, 20), [])
+        self.assertIn('value 20 USD on 2025-03-03', report)
+
+    def test_watch_candidate_with_missing_date_also_listed_unranked(self):
+        item = record(filings=[])
+        item['facts']['distribution_date'] = None
+        rows, ranked = seeker.screen([item], config(), date(2025, 1, 1), date(2025, 3, 20))
+        report = seeker.render(rows, ranked, config(), '2025-03-20', [], date(2025, 1, 1), date(2024, 1, 1), date(2025, 3, 20), [])
+        for heading in ('## Watch list:', '## Unranked:'):
+            section = report.split(heading)[1].split('\n## ')[0]
+            self.assertIn('Issuer One', section)
+            self.assertIn('Distribution date is missing', section)
 
     def test_missing_dates_unranked_with_reason_and_null_registry(self):
         item = record()
@@ -526,6 +716,41 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(seeker.run(args, FakeSEC(), None, config()), 0)
             self.assertEqual(len([p for p in Path(tmp).iterdir() if p.is_dir()]), 2)
             self.assertEqual(first.read_bytes(), first_bytes)
+
+    def test_parent_announces_qualifying_distribution_before_start(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            client = FakeSEC()
+            for url, data in list(client.responses.items()):
+                if url.endswith('form.20250320.idx'):
+                    client.responses[url] = data.replace(b'2025-03-20', b'2025-02-25')
+            args = Namespace(start_date='2025-03-01', as_of='2025-03-20', index_start='2024-10-01', output=Path(tmp))
+            self.assertEqual(seeker.run(args, client, None, config()), 0)
+            rows = json.loads(next(Path(tmp).glob('*/screen.json')).read_text())['rows']
+            self.assertEqual(next(r for r in rows if r['cik'] == CIK)['status']['category'], 'window')
+
+    def test_default_reader_uses_project_root_module_when_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'closes_reader.py').write_text("def daily_closes(ticker, start_date, end_date): return None")
+            with patch.object(seeker, 'ROOT', root), patch.object(seeker, 'SECClient'), patch.object(seeker, 'run', return_value=0) as run:
+                factors = root / 'factors.json'
+                factors.write_text(json.dumps(config()))
+                self.assertEqual(seeker.main(['--start-date', '2025-01-01', '--factors', str(factors)]), 0)
+                self.assertTrue(callable(run.call_args.args[2]))
+
+    def test_stored_cited_parent_cik_supports_a_subsequent_run(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            args = Namespace(start_date='2025-01-01', as_of='2025-03-20', index_start='2024-10-01', output=Path(tmp))
+            seeker.run(args, FakeSEC(), None, config())
+            api = FakeSEC()
+            for url, content in list(api.responses.items()):
+                if isinstance(content, bytes) and b'Parent CIK: 0000000002' in content:
+                    api.responses[url] = content.replace(b' | Parent CIK: 0000000002', b'')
+            seeker.run(args, api, None, config())
+            saved = json.loads((Path(tmp) / 'registry.json').read_text())['companies'][CIK]
+            self.assertIn('https://data.sec.gov/submissions/CIK' + PARENT + '.json', api.urls)
+            self.assertEqual(core.value(saved, 'parent_cik'), PARENT)
+            self.assertEqual(core.value(saved, 'distribution_date'), '2025-03-01')
 
     def test_failed_company_keeps_stale_registry_but_does_not_rank_it(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()):

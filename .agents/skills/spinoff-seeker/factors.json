@@ -1,12 +1,22 @@
 {
-  "window_days": null,
+  "selection_note": "The window is set to 90 NYSE business days. Price weakness is relative to other eligible spinoffs. A smaller gain scores above a larger gain. When total points match, review the newer spinoff first. Price weakness earns up to 100 points. The screen has not been validated.",
+  "window_days": 90,
+  "window_unit": "nyse_business_days",
+  "newest_first_on_ties": true,
   "factors": [
     {
-      "name": "",
-      "metric": "",
-      "direction": "",
-      "chapter": "",
-      "weight": null
+      "name": "Price weakness since first close",
+      "metric": "return_since_first_close_pct",
+      "direction": "lower",
+      "chapter": "Greenblatt, You Can Be a Stock Market Genius, chapter 3 (selling after a spinoff)",
+      "weight": 100
+    },
+    {
+      "name": "Days since distribution",
+      "metric": "days_since_distribution",
+      "direction": "lower",
+      "chapter": "Greenblatt, You Can Be a Stock Market Genius, chapter 3 (early selling period, measured here by calendar days)",
+      "weight": 0
     }
   ]
 }

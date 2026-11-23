@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 from zoneinfo import ZoneInfo
 
-from core import (CORE_FACTS, REGISTRATION_FORMS, SeekerError, build_record, choose_prices,
+from core import (CORE_FACTS, REGISTRATION_FORMS, WINDOW_UNITS, SeekerError, build_record, choose_prices,
                   classify, day, load_factors, measurements, rank, value)
 from edgar import SECClient, base_url, discover, domestic_status, read_filing, submissions
 
@@ -59,17 +59,17 @@ def prices_for(record, reader, as_of):
     return choose_prices(payload, ticker, distribution, as_of)
 
 
-def collect_company(client, cik, index_rows, as_of, start, metrics, evidence):
+def collect_company(client, cik, index_by_cik, as_of, metrics, evidence, previous=None):
     metadata, own_filings = submissions(client, cik, as_of)
     # Index rows catch records not yet incorporated into the submissions response.
-    merged = {f["accession"]: f for f in index_rows if f["cik"] == cik}
+    indexed = index_by_cik.get(cik, [])
+    merged = {f["accession"]: f for f in indexed}
     merged.update({f["accession"]: f for f in own_filings})
     own_filings = sorted(merged.values(), key=lambda f: (f["filed"], f["accession"]))
-    name = metadata.get("name") or next((f["name"] for f in index_rows if f["cik"] == cik), cik)
+    name = metadata.get("name") or next((f["name"] for f in indexed), cik)
     documents, issues = [], []
     for filing in own_filings:
-        if filing["form"] not in REGISTRATION_FORMS | {"CERT", "CERT/A"} and not (
-            filing["form"] in {"8-K", "8-K/A"} and day(filing["filed"]) >= start):
+        if filing["form"] not in REGISTRATION_FORMS | {"CERT", "CERT/A", "8-K", "8-K/A"}:
             continue
         try:
             docs, errors = read_filing(client, filing, evidence)
@@ -81,14 +81,25 @@ def collect_company(client, cik, index_rows, as_of, start, metrics, evidence):
     record["incorporation_source"] = {"url": f"https://data.sec.gov/submissions/CIK{cik}.json",
                                       "stateOfIncorporation": metadata.get("stateOfIncorporation")}
     parent_cik = value(record, "parent_cik")
+    stored_parent = None
+    if previous and not parent_cik and not any(f["field"] == "parent_cik" for f in record["history"]):
+        candidate = previous["facts"].get("parent_cik")
+        current_parent = value(record, "parent")
+        old_parent = value(previous, "parent")
+        parent_conflict = any("Conflicting parent " in issue for issue in record["issues"])
+        if (candidate and not parent_conflict and (not current_parent or old_parent == current_parent)
+                and candidate.get("source", {}).get("filing") and candidate["source"].get("section")
+                and candidate["source"].get("filed") and day(candidate["source"]["filed"]) <= as_of):
+            stored_parent = candidate
+            parent_cik = candidate["value"]
     if parent_cik and parent_cik != cik:
         try:
             _, parent_filings = submissions(client, parent_cik, as_of)
-            parent_by_accession = {f["accession"]: f for f in index_rows if f["cik"] == parent_cik}
+            parent_by_accession = {f["accession"]: f for f in index_by_cik.get(parent_cik, [])}
             parent_by_accession.update({f["accession"]: f for f in parent_filings})
             parent_filings = sorted(parent_by_accession.values(), key=lambda f: (f["filed"], f["accession"]))
             for filing in parent_filings:
-                if filing["form"] not in {"8-K", "8-K/A"} or day(filing["filed"]) < start:
+                if filing["form"] not in {"8-K", "8-K/A"}:
                     continue
                 try:
                     docs, errors = read_filing(client, filing, evidence)
@@ -101,6 +112,9 @@ def collect_company(client, cik, index_rows, as_of, start, metrics, evidence):
         new = build_record(cik, name, documents, own_filings, metrics, issues, domestic_status(metadata))
         new["incorporation_source"] = record["incorporation_source"]
         record = new
+        if stored_parent:
+            record["facts"]["parent_cik"] = stored_parent
+            record["history"].append(stored_parent)
     elif not parent_cik:
         record["issues"].append("Parent CIK not found in readable filings; parent's distribution 8-K could not be searched.")
     return record
@@ -109,7 +123,7 @@ def collect_company(client, cik, index_rows, as_of, start, metrics, evidence):
 def screen(records, config, start, as_of, reader=None):
     rows, eligible = [], []
     for record in records:
-        status = classify(record, as_of, start, config["window_days"])
+        status = classify(record, as_of, start, config["window_days"], config.get("window_unit", "calendar_days"))
         prices = prices_for(record, reader, as_of) if status["category"] in {"window", "unranked", "past"} else {"reason": "No trading name eligible for a price in this section."}
         row = {"cik": record["cik"], "name": record["name"], "status": status, "prices": prices,
                "facts": record["facts"], "measurements": measurements(record, prices, as_of),
@@ -117,7 +131,7 @@ def screen(records, config, start, as_of, reader=None):
         rows.append(row)
         if status["category"] == "window":
             eligible.append(row)
-    ranked = rank(eligible, config["factors"])
+    ranked = rank(eligible, config["factors"], newest_first_on_ties=config.get("newest_first_on_ties", False))
     for row in eligible:
         if row["missing_factors"]:
             row["status"]["category"] = "unranked"
@@ -144,37 +158,67 @@ def source_text(source):
     return f"{source.get('filing', '')}; {source.get('document', '')}; section {source.get('section', '')}; L{source.get('line', '')}; {source.get('quote', '')}"
 
 
+def dated_price(quote):
+    return f"{quote['close']} USD on {quote['date']}" if quote else "not available"
+
+
 def render(rows, ranked, config, run_date, index_sources, start, index_start, as_of, errors):
     price_dates = sorted({r["prices"][key]["date"] for r in rows for key in ("first", "latest") if key in r["prices"]})
     index_date = max((s["through"] for s in index_sources if s.get("through")), default="not available")
+    tie_rule = ("Equal totals put the later distribution date first. Equal dates then use CIK for stable display."
+                if config.get("newest_first_on_ties") else "Equal totals use CIK for stable display.")
     lines = [f"Run date: {run_date} | Price date(s): {', '.join(price_dates) or 'not available'} | Index date: {index_date}", "",
              "# Spinoff screen", "", f"Distribution start: {start}; as of: {as_of}; index search starts: {index_start}.",
-             f"Window: distribution date through distribution date + {config['window_days']} calendar days, inclusive. Trading proof is required.",
-             "Weights and directions are the student's unvalidated hypotheses. This run does not test predictive returns.",
-             "Points = weight × within-factor percentile. Percentile = (worse values + 0.5 × equal OTHER values) / (pool size − 1); a one-name pool receives 0.5. Higher/lower follows the factor file. Ties in total points use CIK for stable display order.",
+             f"Window: distribution date through distribution date + {config['window_days']} {WINDOW_UNITS[config.get('window_unit', 'calendar_days')]}, inclusive. Trading proof is required.",
+             "Weights and directions are unvalidated screen settings. This run does not test predictive returns.",
+             "Points = weight × within-factor percentile. Percentile = (worse values + 0.5 × equal OTHER values) / (pool size − 1); a one-name pool receives 0.5. Higher/lower follows the factor file.",
+             tie_rule,
              "Each factor's pool includes all otherwise eligible in-window names with that metric, even if another metric is missing. A zero weight removes only that factor's points. Missing active metrics leave the name unranked.", "",
              "## Declared factors", ""]
     for factor in config["factors"]:
-        lines.append(f"- {safe(factor['name'])}: metric {safe(factor['metric'])}; direction {factor['direction']}; weight {factor['weight']}; chapter {safe(factor['chapter'])}." + (" Disabled; no points." if str(factor['weight']) in {"0", "0.0"} else ""))
-    lines += ["", "## In-window names by rank", "", "| Rank | Name / CIK | Parent | Distribution | Window ends | First close | Latest close | Points |", "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+        lines.append(f"- {safe(factor['name'])}: metric {safe(factor['metric'])}; direction {factor['direction']}; weight {factor['weight']}; chapter {safe(factor['chapter'])}." + (" Adds no points." if str(factor['weight']) in {"0", "0.0"} else ""))
+    lines += ["", "## In-window names by rank", "", "| Name | Parent | Distribution | Window ends | First close | Points per factor |", "| --- | --- | --- | --- | --- | --- |"]
     for row in ranked:
-        def price(key):
-            item = row["prices"].get(key)
-            return f"{item['close']} USD on {item['date']} ({safe(item['source'])})" if item else "not available"
-        lines.append(f"| {row['rank']} | {safe(row['name'])} / {row['cik']} | {safe(fact_value(row, 'parent'))} | {fact_value(row, 'distribution_date')} | {row['status']['window_end']} | {price('first')} | {price('latest')} | {row['total_points']} |")
+        points = ", ".join(f"{safe(name)} {item['points']}" for name, item in row["points"].items())
+        lines.append(f"| {safe(row['name'])} | {safe(fact_value(row, 'parent'))} | distributed {fact_value(row, 'distribution_date')} | window ends {row['status']['window_end']} | {dated_price(row['prices'].get('first'))} | {points} |")
     if not ranked:
         lines.append("\nNo names could be ranked from the established facts and active factors.")
     for row in rows:
         if row.get("points"):
             lines += ["", f"### Factor points: {safe(row['name'])} ({row['cik']})"]
+            if "rank" in row:
+                lines.append(f"Rank {row['rank']}, total points {row['total_points']}.")
+                for key in ("first", "latest"):
+                    quote = row["prices"].get(key)
+                    if quote:
+                        lines.append(f"- {key} close: {dated_price(quote)} ({safe(quote['source'])})")
             for name, points in row["points"].items():
-                lines.append(f"- {safe(name)}: value {points['value']}; {points['arithmetic']} = {points['points']} points; pool {points['pool_size']}, worse {points['worse_count']}, tied others {points['equal_other_count']}.")
-                lines.append("  Input evidence: " + safe(json.dumps(points["source"], ensure_ascii=False)))
+                if points["weight"] == "0":
+                    lines.append(f"- {safe(name)}: 0 points (weight 0).")
+                    continue
+                measurement = points["source"]
+                evidence = measurement["source"]
+                metric = points["metric"]
+                display = points["value"]
+                if metric in {"first_close", "latest_close"}:
+                    display = dated_price(evidence)
+                    reference = evidence["source"]
+                elif metric == "return_since_first_close_pct":
+                    display += "%"
+                    reference = " to ".join(f"{dated_price(evidence[k])} ({evidence[k]['source']})" for k in ("first", "latest"))
+                else:
+                    reference = json.dumps(measurement, ensure_ascii=False)
+                lines.append(f"- {safe(name)}: value {display}; {points['arithmetic']} = {points['points']} points; pool {points['pool_size']}, worse {points['worse_count']}, tied others {points['equal_other_count']}.")
+                lines.append("  Input evidence: " + safe(reference))
     for category, heading in (("watch", "Watch list: registered or listing approved, not yet proven trading"),
                               ("unranked", "Unranked: missing evidence or inputs"), ("dropped", "Dropped and why"),
-                              ("past", "Past the window"), ("outside", "Before the requested distribution start")):
+                              ("past", "Past the window"), ("outside", "Before the requested distribution start"),
+                              ("outside_us", "Outside the U.S. screen")):
         lines += ["", "## " + heading, ""]
         subset = [r for r in rows if r["status"]["category"] == category]
+        if category == "unranked":
+            subset.extend(r for r in rows if r["status"]["category"] == "watch"
+                          and any(not r["facts"].get(k) for k in ("distribution_date", "record_date")))
         if not subset:
             lines.append("None.")
         for row in subset:
@@ -229,14 +273,21 @@ def run(args, client, reader, config):
         except ValueError:
             raise SeekerError("Existing registry is invalid JSON; restore it before running.") from None
     rows, indexes = discover(client, index_start, as_of)
-    candidates = {r["cik"] for r in rows if r["form"] in REGISTRATION_FORMS | {"CERT", "CERT/A"}}
+    index_by_cik = {}
+    candidates = set()
+    for row in rows:
+        index_by_cik.setdefault(row["cik"], []).append(row)
+        if row["form"] in REGISTRATION_FORMS | {"CERT", "CERT/A"}:
+            candidates.add(row["cik"])
+    del rows
     candidates.update(previous.get("companies", {}))
     records, errors = [], []
     metrics = [f["metric"] for f in config["factors"]]
     for cik in sorted(candidates):
         print(f"Reading registration trail for CIK {cik}", flush=True)
         try:
-            records.append(collect_company(client, cik, rows, as_of, start, metrics, folder / "filings"))
+            records.append(collect_company(client, cik, index_by_cik, as_of, metrics, folder / "filings",
+                                           previous.get("companies", {}).get(cik)))
         except SeekerError as exc:
             errors.append(f"CIK {cik}: {exc}")
     screen_rows, ranked = screen(records, config, start, as_of, reader)
@@ -275,7 +326,10 @@ def main(argv=None):
             raise SeekerError("Require 1994-07-01 <= index-start <= start-date <= as-of.")
         if as_of > datetime.now(ZoneInfo("America/New_York")).date():
             raise SeekerError("As-of cannot be in the future.")
-        reader = load_reader(args.closes_reader)
+        reader_path = args.closes_reader
+        if reader_path is None and (ROOT / "closes_reader.py").is_file():
+            reader_path = ROOT / "closes_reader.py"
+        reader = load_reader(reader_path)
         client = SECClient(args.env, args.output / "cache")
         return run(args, client, reader, config)
     except (SeekerError, OSError) as exc:
