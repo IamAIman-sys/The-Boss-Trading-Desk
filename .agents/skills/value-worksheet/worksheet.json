@@ -1,0 +1,34 @@
+{
+  "_read_me": [
+    "YOU write every value in this file by hand (Week 4, Teaching 4). No AI fills it in.",
+    "The worksheet skill stops and lists each blank value that your chosen method needs.",
+    "persona_file: the path, from the project folder, of the persona you wrote for the worksheet's judgment.",
+    "value_range.method: one of",
+    "  owner_cash_flow_multiple  value = owner cash flow x multiple            (needs: multiple)",
+    "  owner_cash_flow_yield     value = owner cash flow / (required_yield_pct / 100)   (needs: required_yield_pct)",
+    "  owner_cash_flow_growing   value = owner cash flow x (1 + g/100) / (r/100 - g/100) (needs: discount_rate_pct, growth_pct; r > g)",
+    "value_range.subtract_net_debt: true to value the shares (business value minus net debt), false to skip it.",
+    "low and mid: the rates for each case. Fill only the ones your method needs; leave the others null.",
+    "view.compare_price_with: low or mid. The view is 'more than the price' when that case's value per share is above the price.",
+    "client.purchase_size_usd: the client's purchase size in USD.",
+    "client.max_share_of_daily_volume_pct: the largest share (%) of one day's median dollar volume the purchase may be.",
+    "client.median_volume_days: how many trading days before the filing time the median dollar volume uses.",
+    "insiders.lookback_days: how many calendar days of Form 4s before the filing time to read.",
+    "conviction: high only when the margin of safety against the low case is at least the threshold, and each required item holds; else low."
+  ],
+  "persona_file": "",
+  "value_range": {
+    "method": "",
+    "subtract_net_debt": null,
+    "low": {"multiple": null, "required_yield_pct": null, "discount_rate_pct": null, "growth_pct": null},
+    "mid": {"multiple": null, "required_yield_pct": null, "discount_rate_pct": null, "growth_pct": null}
+  },
+  "view": {"compare_price_with": ""},
+  "client": {"purchase_size_usd": null, "max_share_of_daily_volume_pct": null, "median_volume_days": null},
+  "insiders": {"lookback_days": null},
+  "conviction": {
+    "high_if_margin_of_safety_pct_at_least": null,
+    "high_requires_buyable": null,
+    "high_requires_insider_purchases": null
+  }
+}
