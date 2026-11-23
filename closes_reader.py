@@ -130,7 +130,11 @@ class LsegSource:
                    capture_output=True, text=True, timeout=LSEG_SECONDS,
                    env={**os.environ, "LSEG_APP_KEY": self.app_key})  # the key goes by environment, not argv
         if done.returncode != 0:
-            raise RuntimeError(f"LSEG environment exit code {done.returncode}")
+            last = [line.strip() for line in (getattr(done, "stderr", "") or "").splitlines() if line.strip()]
+            detail = (last[-1] if last else "no error text")[:300]
+            if self.app_key:
+                detail = detail.replace(self.app_key, "<key>")  # never print the key
+            raise RuntimeError(f"LSEG environment exit code {done.returncode}: {detail}")
         lines = [line for line in done.stdout.splitlines() if line.strip()]
         answer = json.loads(lines[-1]) if lines else None
         if not answer:
@@ -145,12 +149,11 @@ class LsegSource:
                 frame = ld.get_history(universe=ric, fields=[LSEG_CLOSE_FIELD, LSEG_VOLUME_FIELD],
                                        interval="daily", start=start.isoformat(), end=end.isoformat(),
                                        parameters=LSEG_PARAMETERS, count=LSEG_MAX_ROWS,
-                                       use_field_names_in_headers=True)
+                                       **_field_name_headers(ld))
                 if frame is None or frame.empty:
                     continue
-                columns = {str(c).upper(): c for c in frame.columns}
-                close = columns.get(LSEG_CLOSE_FIELD.upper())
-                volume = columns.get(LSEG_VOLUME_FIELD.upper())
+                close = _column(frame, LSEG_CLOSE_FIELD)
+                volume = _column(frame, LSEG_VOLUME_FIELD)
                 if close is None:
                     continue
                 found = [{"date": _day(index).isoformat(), "close": None if str(row[close]) == "nan" else row[close],
@@ -163,6 +166,18 @@ class LsegSource:
             return None
         finally:
             ld.close_session()
+
+
+def _field_name_headers(ld):
+    """Ask for field names (not display titles) as column headers. lseg-data 2.x: header_type; older: a flag."""
+    header_type = getattr(ld, "HeaderType", None)
+    return {"header_type": header_type.NAME} if header_type is not None else {"use_field_names_in_headers": True}
+
+
+def _column(frame, field):
+    """The frame's column for a field, named "TR.CLOSEPRICE" or "CLOSEPRICE" (any case), or None."""
+    wanted = {field.upper(), field.upper().removeprefix("TR.")}
+    return next((c for c in frame.columns if str(c).upper() in wanted), None)
 
 
 def source_from_env(env=None):
@@ -186,7 +201,8 @@ def daily_closes(ticker, start_date, end_date, source=None):
     except ValueError:
         raise
     except Exception as exc:  # the vendor library or the file failed: say so, never guess
-        print(f"Closes reader: source failed ({type(exc).__name__}); prices not available.", file=sys.stderr)
+        detail = f": {exc}" if isinstance(exc, RuntimeError) and str(exc) else ""
+        print(f"Closes reader: source failed ({type(exc).__name__}{detail}); prices not available.", file=sys.stderr)
         return NOT_AVAILABLE
     if not result:
         return NOT_AVAILABLE

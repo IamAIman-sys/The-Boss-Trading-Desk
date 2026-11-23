@@ -148,11 +148,50 @@ class LsegEnvironmentTests(unittest.TestCase):
         source.rows = lambda ticker, start, end: source._rows_from_lseg_python(ticker, start, end, run)
         self.assertEqual(reader.daily_closes("ZZZT", "2030-01-01", "2030-01-31", source=source), "not available")
 
+    def test_environment_error_line_is_shown_without_the_key(self):
+        run, _ = self.fake_run("", code=1)
+        real = run
+
+        def run_with_error(command, **kwargs):
+            done = real(command, **kwargs)
+            done.stderr = "Traceback...\nlseg.data.errors.LDError: session failed for SECRET-KEY"
+            return done
+        source = reader.LsegSource("SECRET-KEY")
+        with self.assertRaises(RuntimeError) as caught:
+            source._rows_from_lseg_python("ZZZT", reader._day("2030-01-01"), reader._day("2030-01-31"), run_with_error)
+        self.assertIn("LDError: session failed for <key>", str(caught.exception))
+        self.assertNotIn("SECRET-KEY", str(caught.exception))
+
     def test_no_lseg_environment_is_not_available(self):
         (self.venv / "bin" / "python").unlink()
         source = reader.LsegSource("k")
         source.rows = lambda ticker, start, end: source._rows_from_lseg_python(ticker, start, end, None)
         self.assertEqual(reader.daily_closes("ZZZT", "2030-01-01", "2030-01-31", source=source), "not available")
+
+
+class LsegRequestShapeTests(unittest.TestCase):
+    """lseg-data 2.x takes header_type; older versions took use_field_names_in_headers."""
+    def test_new_library_gets_header_type_name(self):
+        class HeaderType:
+            NAME = "name"
+
+        class NewLd:
+            pass
+        NewLd.HeaderType = HeaderType
+        self.assertEqual(reader._field_name_headers(NewLd), {"header_type": "name"})
+
+    def test_old_library_gets_the_flag(self):
+        class OldLd:
+            pass
+        self.assertEqual(reader._field_name_headers(OldLd), {"use_field_names_in_headers": True})
+
+    def test_column_found_with_or_without_the_tr_prefix(self):
+        class Frame:
+            def __init__(self, columns):
+                self.columns = columns
+        self.assertEqual(reader._column(Frame(["TR.CLOSEPRICE", "x"]), "TR.CLOSEPRICE"), "TR.CLOSEPRICE")
+        self.assertEqual(reader._column(Frame(["ClosePrice"]), "TR.CLOSEPRICE"), "ClosePrice")
+        self.assertIsNone(reader._column(Frame(["Close Price"]), "TR.CLOSEPRICE"))
 
 
 if __name__ == "__main__":
